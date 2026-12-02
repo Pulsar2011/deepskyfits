@@ -346,7 +346,8 @@ namespace DSL {
                 ld > static_cast<long double>(std::numeric_limits<T>::max()))
                 return false;
             
-            // reject fractional part (avoid silent truncation)
+            // fractional values are accepted: the caller rounds them to nearest
+            // (FITSimg<T>::toStorage), it does not truncate them
             return true;
         }
         else if constexpr (std::is_integral_v<S> && std::is_integral_v<T>)

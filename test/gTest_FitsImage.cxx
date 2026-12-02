@@ -13,6 +13,11 @@
 #include <type_traits>
 #include <cmath>
 #include <filesystem>
+#include <algorithm>
+#include <chrono>
+#include <functional>
+#include <map>
+#include <vector>
 
 using namespace DSL;
 
@@ -2245,4 +2250,457 @@ TEST(FITSimgCast, Cast_UINT32_to_UINT16_clamping)
                 EXPECT_GE((*cdata)[k], U16_MIN);
                 EXPECT_LE((*cdata)[k], U16_MAX);
         }
+}
+
+// ---------------------------------------------------------------------------
+//  Arithmetic operators (+=, -=, *=, /=): masks, rounding, zero divisors,
+//  multi-threaded path
+// ---------------------------------------------------------------------------
+
+namespace
+{
+    // Sets both process-wide parallel thresholds (scalar and array operands) and restores them
+    // when the scope ends.
+    struct ParallelThresholdGuard
+    {
+        size_t savedScalar = FITScube::ScalarParallelThreshold();
+        size_t savedArray  = FITScube::ArrayParallelThreshold();
+        explicit ParallelThresholdGuard(size_t value)
+        {
+            FITScube::SetScalarParallelThreshold(value);
+            FITScube::SetArrayParallelThreshold(value);
+        }
+        ~ParallelThresholdGuard()
+        {
+            FITScube::SetScalarParallelThreshold(savedScalar);
+            FITScube::SetArrayParallelThreshold(savedArray);
+        }
+    };
+
+    // Number of pixels whose value or mask differs between a and b.
+    template<typename T>
+    size_t countDifferences(const FITSimg<T>& a, const FITSimg<T>& b)
+    {
+        const std::valarray<T>* da = a.template GetData<T>();
+        const std::valarray<T>* db = b.template GetData<T>();
+        size_t nDiff = 0;
+        for(size_t k = 0; k < da->size(); ++k)
+            if((*da)[k] != (*db)[k] || a.Masked(k) != b.Masked(k))
+                ++nDiff;
+        return nDiff;
+    }
+}
+
+TEST(FITSimgOperators, MaskedPixelsUnchanged)
+{
+    verbose = verboseLevel::VERBOSE_NONE;
+
+    const size_t N = 10;
+    FITSimg<float> img(2, {N, N});
+    std::valarray<float>* data = img.GetData<float>();
+    ASSERT_NE(data, nullptr);
+
+    for(size_t k = 0; k < data->size(); ++k)
+    {
+        (*data)[k] = 10.f;
+        if(!(k % 3)) img.MaskPixels({k});
+    }
+
+    const std::valarray<double> arr(2.0, data->size());
+
+    img += 5.0;  img -= 1.0;  img *= 3.0;  img /= 2.0;   // scalar operands
+    img += arr;  img -= arr;  img *= arr;  img /= arr;   // valarray operands
+
+    for(size_t k = 0; k < data->size(); ++k)
+    {
+        if(!(k % 3))
+        {
+            EXPECT_TRUE(img.Masked(k));
+            EXPECT_EQ((*data)[k], 10.f);
+        }
+        else
+        {
+            EXPECT_FALSE(img.Masked(k));
+            EXPECT_FLOAT_EQ((*data)[k], 21.f);   // (10+5-1)*3/2 = 21, then +2-2, *2/2
+        }
+    }
+}
+
+TEST(FITSimgOperators, FloatOperandRoundsToNearest)
+{
+    verbose = verboseLevel::VERBOSE_NONE;
+
+    const size_t N = 4;
+    FITSimg<int16_t> img(2, {N, N});
+    std::valarray<int16_t>* data = img.GetData<int16_t>();
+    ASSERT_NE(data, nullptr);
+    (*data) = static_cast<int16_t>(10);
+
+    img -= 2.7;                                   // 10 - 3
+    for(size_t k = 0; k < data->size(); ++k)
+        EXPECT_EQ((*data)[k], 7);
+
+    img += -2.7;                                  // 7 + (-3), not 7 + (-2)
+    for(size_t k = 0; k < data->size(); ++k)
+        EXPECT_EQ((*data)[k], 4);
+
+    img += 2.5;                                   // halves away from zero: 4 + 3
+    for(size_t k = 0; k < data->size(); ++k)
+        EXPECT_EQ((*data)[k], 7);
+
+    // valarray and image operands follow the same rule as the scalar one
+    const std::valarray<double> arr(-2.7, data->size());
+    img += arr;                                   // 7 + (-3)
+    for(size_t k = 0; k < data->size(); ++k)
+        EXPECT_EQ((*data)[k], 4);
+
+    FITSimg<float> other(2, {N, N});
+    std::valarray<float>* odata = other.GetData<float>();
+    ASSERT_NE(odata, nullptr);
+    (*odata) = 2.7f;
+    img -= other;                                 // 4 - 3
+    for(size_t k = 0; k < data->size(); ++k)
+    {
+        EXPECT_EQ((*data)[k], 1);
+        EXPECT_FALSE(img.Masked(k));
+    }
+}
+
+TEST(FITSimgOperators, DivisionByZeroIsMaskedOrThrows)
+{
+    verbose = verboseLevel::VERBOSE_NONE;
+
+    const size_t N = 4;
+    FITSimg<int16_t> img(2, {N, N});
+    std::valarray<int16_t>* data = img.GetData<int16_t>();
+    ASSERT_NE(data, nullptr);
+    (*data) = static_cast<int16_t>(100);
+
+    // scalar: 0.4 converts to 0 for an integer image
+    EXPECT_THROW(img /= 0.4, FITSexception);
+    EXPECT_THROW(img /= 0,   FITSexception);
+    for(size_t k = 0; k < data->size(); ++k)
+    {
+        EXPECT_EQ((*data)[k], 100);
+        EXPECT_FALSE(img.Masked(k));
+    }
+
+    // valarray: a divisor of 0, or 0.3 (converts to 0), masks the pixel and leaves it unchanged
+    std::valarray<double> arr(4.0, data->size());
+    arr[1] = 0.0;
+    arr[2] = 0.3;
+    img /= arr;
+    for(size_t k = 0; k < data->size(); ++k)
+    {
+        if(k == 1 || k == 2)
+        {
+            EXPECT_TRUE(img.Masked(k));
+            EXPECT_EQ((*data)[k], 100);
+        }
+        else
+        {
+            EXPECT_FALSE(img.Masked(k));
+            EXPECT_EQ((*data)[k], 25);
+        }
+    }
+
+    // image: same rule, added to the divisor image's own mask
+    FITSimg<float> other(2, {N, N});
+    std::valarray<float>* odata = other.GetData<float>();
+    ASSERT_NE(odata, nullptr);
+    (*odata)    = 5.f;
+    (*odata)[3] = 0.f;
+    (*odata)[4] = 0.3f;
+    other.MaskPixels({5});
+    img /= other;
+    for(size_t k = 0; k < data->size(); ++k)
+    {
+        if(k == 1 || k == 2)
+        {
+            EXPECT_TRUE(img.Masked(k));
+            EXPECT_EQ((*data)[k], 100);
+        }
+        else if(k >= 3 && k <= 5)
+        {
+            EXPECT_TRUE(img.Masked(k));
+            EXPECT_EQ((*data)[k], 25);
+        }
+        else
+        {
+            EXPECT_FALSE(img.Masked(k));
+            EXPECT_EQ((*data)[k], 5);
+        }
+    }
+}
+
+TEST(FITSimgOperators, UInt8WrapAround)
+{
+    verbose = verboseLevel::VERBOSE_NONE;
+
+    FITSimg<uint8_t> img(2, {4, 4});
+    std::valarray<uint8_t>* data = img.GetData<uint8_t>();
+    ASSERT_NE(data, nullptr);
+    (*data) = static_cast<uint8_t>(250);
+
+    img += 10;                                    // (250 + 10) mod 256
+    for(size_t k = 0; k < data->size(); ++k)
+        EXPECT_EQ((*data)[k], 4);
+}
+
+TEST(FITSimgOperators, IntegerOverflowWrapsWithoutUndefinedBehaviour)
+{
+    verbose = verboseLevel::VERBOSE_NONE;
+
+    // uint16 × uint16 is promoted to int in C++: 65535 × 65535 would overflow it.
+    // (2^16 - 1)^2 = 2^32 - 2^17 + 1 ≡ 1 (mod 2^16), for scalar, valarray and image operands.
+    {
+        FITSimg<uint16_t> img(2, {4, 4});
+        std::valarray<uint16_t>* data = img.GetData<uint16_t>();
+        ASSERT_NE(data, nullptr);
+
+        (*data) = static_cast<uint16_t>(65535);
+        img *= static_cast<uint16_t>(65535);
+        for(size_t k = 0; k < data->size(); ++k)
+            EXPECT_EQ((*data)[k], 1);
+
+        (*data) = static_cast<uint16_t>(65535);
+        img *= std::valarray<uint16_t>(static_cast<uint16_t>(65535), data->size());
+        for(size_t k = 0; k < data->size(); ++k)
+            EXPECT_EQ((*data)[k], 1);
+
+        FITSimg<uint16_t> other(2, {4, 4});
+        (*other.GetData<uint16_t>()) = static_cast<uint16_t>(65535);
+        (*data) = static_cast<uint16_t>(65535);
+        img *= other;
+        for(size_t k = 0; k < data->size(); ++k)
+            EXPECT_EQ((*data)[k], 1);
+    }
+
+    // signed int32 overflow wraps as two's complement
+    {
+        const int32_t i32max = std::numeric_limits<int32_t>::max();
+        const int32_t i32min = std::numeric_limits<int32_t>::min();
+
+        FITSimg<int32_t> img(2, {4, 4});
+        std::valarray<int32_t>* data = img.GetData<int32_t>();
+        ASSERT_NE(data, nullptr);
+
+        (*data) = i32max;
+        img += 1;
+        for(size_t k = 0; k < data->size(); ++k)
+            EXPECT_EQ((*data)[k], i32min);
+
+        img -= 1;
+        for(size_t k = 0; k < data->size(); ++k)
+            EXPECT_EQ((*data)[k], i32max);
+
+        img *= 2;                                 // 2^32 - 2 ≡ -2
+        for(size_t k = 0; k < data->size(); ++k)
+            EXPECT_EQ((*data)[k], -2);
+
+        // MIN / -1 overflows int32: it wraps to MIN, for scalar, valarray and image divisors
+        (*data) = i32min;
+        img /= -1;
+        for(size_t k = 0; k < data->size(); ++k)
+            EXPECT_EQ((*data)[k], i32min);
+
+        img /= std::valarray<int32_t>(-1, data->size());
+        for(size_t k = 0; k < data->size(); ++k)
+            EXPECT_EQ((*data)[k], i32min);
+
+        FITSimg<int32_t> minusOne(2, {4, 4});
+        (*minusOne.GetData<int32_t>()) = -1;
+        img /= minusOne;
+        for(size_t k = 0; k < data->size(); ++k)
+        {
+            EXPECT_EQ((*data)[k], i32min);
+            EXPECT_FALSE(img.Masked(k));
+        }
+
+        // ordinary division by -1 is unchanged
+        (*data) = 7;
+        img /= -1;
+        for(size_t k = 0; k < data->size(); ++k)
+            EXPECT_EQ((*data)[k], -7);
+    }
+
+    // signed int16 results keep the low 16 bits
+    {
+        FITSimg<int16_t> img(2, {4, 4});
+        std::valarray<int16_t>* data = img.GetData<int16_t>();
+        ASSERT_NE(data, nullptr);
+
+        (*data) = static_cast<int16_t>(32767);
+        img += 1;
+        for(size_t k = 0; k < data->size(); ++k)
+            EXPECT_EQ((*data)[k], -32768);
+    }
+}
+
+TEST(FITSimgOperators, ThreadedPathMatchesSingleThread)
+{
+    verbose = verboseLevel::VERBOSE_NONE;
+
+    const size_t W = 1100, H = 1000;              // 1.1 M pixels: uneven chunk boundaries
+    const size_t never = std::numeric_limits<size_t>::max();
+
+    // image to modify: values in [-300, 700), every 7th pixel masked
+    auto fillImage = [&](FITSimg<int32_t>& img)
+    {
+        std::valarray<int32_t>* d = img.GetData<int32_t>();
+        pxMask m(false, d->size());
+        for(size_t k = 0; k < d->size(); ++k)
+        {
+            (*d)[k] = static_cast<int32_t>(k % 1000) - 300;
+            m[k]    = !(k % 7);
+        }
+        img.MaskPixels(m);
+    };
+
+    FITSimg<int32_t> serial(2, {W, H}), threaded(2, {W, H});
+    fillImage(serial);
+    fillImage(threaded);
+
+    // operands: valarray of 1.6 (→ 2), image of (k % 5) * 0.7 (→ 0, 1, 1, 2, 3) with every 11th pixel masked
+    const std::valarray<double> arr(1.6, W * H);
+    FITSimg<float> other(2, {W, H});
+    {
+        std::valarray<float>* od = other.GetData<float>();
+        pxMask m(false, od->size());
+        for(size_t k = 0; k < od->size(); ++k)
+        {
+            (*od)[k] = static_cast<float>(k % 5) * 0.7f;
+            m[k]     = !(k % 11);
+        }
+        other.MaskPixels(m);
+    }
+
+    auto step = [&](const char* what, auto&& op)
+    {
+        { ParallelThresholdGuard g(never); op(serial);   }
+        { ParallelThresholdGuard g(0);     op(threaded); }
+        EXPECT_EQ(countDifferences(serial, threaded), 0u) << "after " << what;
+    };
+
+    step("+= scalar",   [&](FITSimg<int32_t>& im){ im += 7.6;   });
+    EXPECT_EQ((*threaded.GetData<int32_t>())[1], -299 + 8);   // the threaded pass did run
+    step("-= scalar",   [&](FITSimg<int32_t>& im){ im -= 3;     });
+    step("*= scalar",   [&](FITSimg<int32_t>& im){ im *= 2;     });
+    step("/= scalar",   [&](FITSimg<int32_t>& im){ im /= 1.6;   });
+    step("+= valarray", [&](FITSimg<int32_t>& im){ im += arr;   });
+    step("-= valarray", [&](FITSimg<int32_t>& im){ im -= arr;   });
+    step("*= valarray", [&](FITSimg<int32_t>& im){ im *= arr;   });
+    step("/= valarray", [&](FITSimg<int32_t>& im){ im /= arr;   });
+    step("+= image",    [&](FITSimg<int32_t>& im){ im += other; });
+    step("-= image",    [&](FITSimg<int32_t>& im){ im -= other; });
+    step("*= image",    [&](FITSimg<int32_t>& im){ im *= other; });
+    step("/= image",    [&](FITSimg<int32_t>& im){ im /= other; });
+}
+
+// ---------------------------------------------------------------------------
+//  Timing sweep used to choose FITScube::kDefaultScalarParallelThreshold ("+= scalar" rows)
+//  and FITScube::kDefaultArrayParallelThreshold ("*= image" and "/= image" rows).
+//  Disabled, so ctest skips it. Run it with:
+//    ./gTest_FitsImage --gtest_also_run_disabled_tests --gtest_filter='FITSimgBench.*'
+//  Each op is repeated on the same image, so images of a few MB stay in the CPU caches
+//  between repetitions, which favours the single thread: images read from disk gain from
+//  threads at somewhat smaller sizes than the suggestions printed at the end.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+    // Median wall time (µs) of 7 calls of op on an image of n pixels, at the given threshold.
+    template<typename T>
+    double medianMicroseconds(size_t n, size_t threshold,
+                              const std::function<void(FITSimg<T>&, const FITSimg<T>&)>& op)
+    {
+        FITSimg<T> img  (2, {size_t(1024), n / 1024});
+        FITSimg<T> other(2, {size_t(1024), n / 1024});
+        (*img.template GetData<T>())   = static_cast<T>(3);   // also touches every page before timing
+        (*other.template GetData<T>()) = static_cast<T>(1);
+
+        ParallelThresholdGuard guard(threshold);
+        std::vector<double> t;
+        for(int r = 0; r < 7; ++r)
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            op(img, other);
+            const auto t1 = std::chrono::steady_clock::now();
+            t.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+        std::nth_element(t.begin(), t.begin() + 3, t.end());
+        return t[3];
+    }
+}
+
+TEST(FITSimgBench, DISABLED_parallelThresholdSweep)
+{
+    verbose = verboseLevel::VERBOSE_NONE;
+
+    const size_t never = std::numeric_limits<size_t>::max();
+
+    // per 2^k: largest parallel/serial time ratio over all types, for each operand kind
+    std::map<int, double> worstScalar, worstArray;
+
+    auto sweep = [&](const char* typeName, auto tag)
+    {
+        using T  = decltype(tag);
+        using Op = std::function<void(FITSimg<T>&, const FITSimg<T>&)>;
+        struct BenchOp { const char* name; bool scalar; Op op; };
+        const std::vector<BenchOp> ops = {
+            {"+= scalar", true,  [](FITSimg<T>& a, const FITSimg<T>&  ){ a += static_cast<T>(1); }},
+            {"*= image",  false, [](FITSimg<T>& a, const FITSimg<T>& b){ a *= b; }},
+            {"/= image",  false, [](FITSimg<T>& a, const FITSimg<T>& b){ a /= b; }},
+        };
+
+        for(int k = 14; k <= 24; ++k)
+        {
+            const size_t n = size_t(1) << k;
+            for(const auto& op : ops)
+            {
+                const double ts = medianMicroseconds<T>(n, never, op.op);
+                const double tp = medianMicroseconds<T>(n, 0,     op.op);
+                const double r  = tp / ts;
+                std::map<int, double>& worst = op.scalar ? worstScalar : worstArray;
+                worst[k] = std::max(worst[k], r);
+                std::printf("%-9s %-10s 2^%-3d %10zu %12.1f %12.1f %8.2f\n",
+                            typeName, op.name, k, n, ts, tp, r);
+            }
+        }
+    };
+
+    std::printf("hardware_concurrency = %u\n", std::thread::hardware_concurrency());
+    std::printf("%-9s %-10s %-5s %10s %12s %12s %8s\n",
+                "type", "op", "n", "pixels", "serial us", "parallel us", "ratio");
+    sweep("uint16_t", uint16_t{});
+    sweep("float",    float{});
+    sweep("double",   double{});
+
+    // smallest 2^k from which parallel is at least 10 % faster for every type, at every larger size too
+    auto crossover = [](const std::map<int, double>& worst)
+    {
+        int k0 = -1;
+        for(auto it = worst.rbegin(); it != worst.rend(); ++it)
+        {
+            if(it->second > 0.9)
+                break;
+            k0 = it->first;
+        }
+        return k0;
+    };
+
+    auto report = [](const char* name, int k0)
+    {
+        if(k0 < 0)
+            std::printf("%s: threads are not 10 %% faster at 2^24 pixels for every type: "
+                        "set it above 2^24\n", name);
+        else
+            std::printf("Suggested FITScube::%s = size_t(1) << %d  (%zu pixels)\n",
+                        name, k0, size_t(1) << k0);
+    };
+
+    std::printf("\n");
+    report("kDefaultScalarParallelThreshold", crossover(worstScalar));
+    report("kDefaultArrayParallelThreshold",  crossover(worstArray));
+    SUCCEED();
 }

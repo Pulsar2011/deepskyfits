@@ -28,6 +28,10 @@ class FITSmanager;
 
 #pragma region - FITScube class implementation
 
+    // Single definitions, in libDSTfits, so every binary sees the same thresholds.
+    std::atomic<size_t> FITScube::scalarParallelThreshold{FITScube::kDefaultScalarParallelThreshold};
+    std::atomic<size_t> FITScube::arrayParallelThreshold {FITScube::kDefaultArrayParallelThreshold};
+
 #pragma region * protected member function
 
     std::vector<std::string> FITScube::makeAlphaSequence(std::size_t n) const

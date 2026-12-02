@@ -28,6 +28,7 @@
 #include <thread>
 #include <mutex>
 #include <future>
+#include <atomic>
 
 #include "FITShdu.h"
 #include "FITSexception.h"
@@ -89,11 +90,59 @@ namespace DSL
             return data->template applyIfType<U>([&](std::valarray<U>& arr){fn(arr);});
         }
 
+        // helper: const access to the mask of another cube, without the copy made by GetMask()
+        static const pxMask& MaskOf(const FITScube& cube) { return cube.mask; }
+
+        /**
+         * @brief Run fn(begin, end) over the index range [0, n).
+         * @details When n >= threshold, the range is split into hardware_concurrency()
+         *          contiguous chunks: the first one runs on the calling thread, the others through
+         *          std::async. Below the threshold, fn(0, n) runs once on the calling thread.
+         *          Chunks never overlap, so fn may write element i of any array without locking.
+         * @param n         Number of elements.
+         * @param threshold Element count from which the range is split (ScalarParallelThreshold()
+         *                  or ArrayParallelThreshold()).
+         * @param fn        Callable taking (size_t begin, size_t end).
+         */
+        template<typename Fn>
+        static void ForEachChunk(const size_t n, const size_t threshold, Fn&& fn)
+        {
+            if(n == 0)
+                return;
+
+            const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+            if(hw == 1 || n < threshold)
+            {
+                fn(size_t{0}, n);
+                return;
+            }
+
+            const size_t chunks    = std::min(hw, n);
+            const size_t chunkSize = (n + chunks - 1) / chunks;
+
+            std::vector< std::future<void> > futs;
+            futs.reserve(chunks - 1);
+            for(size_t c = 1; c < chunks; ++c)
+            {
+                const size_t begin = c * chunkSize;
+                if(begin >= n)
+                    break;
+                const size_t end = std::min(n, begin + chunkSize);
+                futs.emplace_back(std::async(std::launch::async, [&fn, begin, end]{ fn(begin, end); }));
+            }
+
+            fn(size_t{0}, std::min(n, chunkSize));   // first chunk on the calling thread
+            for(auto& f : futs)
+                f.get();
+        }
+
 #pragma endregion
 #pragma region * Protected member function
         static std::vector<size_t> Build_axis(const size_t&, const std::initializer_list<size_t>&);
-        
+
     private:
+        static std::atomic<size_t> scalarParallelThreshold;   //!< see ScalarParallelThreshold(); defined in FITSimg.cxx
+        static std::atomic<size_t> arrayParallelThreshold;    //!< see ArrayParallelThreshold(); defined in FITSimg.cxx
 #pragma endregion
 #pragma region * Initialization
         void init();                    //!< Initialization
@@ -447,6 +496,26 @@ namespace DSL
 #pragma endregion
 #pragma region * Operator
 
+        /// Default of ScalarParallelThreshold(): 2^23 = 8,388,608 pixels, about a 2900×2900 image.
+        static constexpr size_t kDefaultScalarParallelThreshold = size_t(1) << 23;
+        /// Default of ArrayParallelThreshold(): 2^20 = 1,048,576 pixels, about a 1024×1024 image.
+        static constexpr size_t kDefaultArrayParallelThreshold  = size_t(1) << 20;
+
+        /**
+         * @brief Pixel counts from which the arithmetic operators (+=, -=, *=, /=) run multi-threaded.
+         * @details ScalarParallelThreshold() applies to the operators with a scalar operand,
+         *          ArrayParallelThreshold() to those with a std::valarray or image operand.
+         *          With a scalar operand the loop only reads and writes the image itself, and one
+         *          core already runs it at memory speed, so threads pay off only on larger images.
+         *          Smaller images run on the calling thread, because starting the threads would
+         *          cost more than the pass itself. 0 forces the multi-threaded path, SIZE_MAX the
+         *          single-threaded one. The values are shared by the whole process.
+         */
+        static size_t ScalarParallelThreshold() { return scalarParallelThreshold.load(std::memory_order_relaxed); }
+        static void   SetScalarParallelThreshold(const size_t nPixels) { scalarParallelThreshold.store(nPixels, std::memory_order_relaxed); }
+        static size_t ArrayParallelThreshold()  { return arrayParallelThreshold.load(std::memory_order_relaxed); }
+        static void   SetArrayParallelThreshold(const size_t nPixels)  { arrayParallelThreshold.store(nPixels, std::memory_order_relaxed); }
+
 #pragma region -- Operator +=
         virtual void operator+=(const  uint8_t& val){};
         virtual void operator+=(const   int8_t& val){};
@@ -724,7 +793,63 @@ namespace DSL
         
     private:
         template< typename S > void ReadArray(const std::shared_ptr<fitsfile>& fptr); //!< Read and interpret FITS BINARY data
-        
+
+        /**
+         * @brief Convert an operand of type S to the storage type T.
+         * @details Floating-point to integer rounds to nearest, halves away from zero
+         *          (-2.7 → -3, 2.5 → 3), as cast() does. Every other conversion is a static_cast.
+         */
+        template< typename S >
+        static T toStorage(const S& x)
+        {
+            if constexpr (std::is_floating_point_v<S> && std::is_integral_v<T>)
+                return static_cast<T>(std::round(x));
+            else
+                return static_cast<T>(x);
+        }
+
+        /**
+         * @brief a OP b in the storage type T, for OP = std::plus<>, std::minus<>, std::multiplies<>.
+         * @details Integer results wrap modulo 2^N, N the bit width of T (uint8 250 + 10 = 4).
+         *          Done naively, C++ promotes types narrower than int to int, so uint16 × uint16
+         *          can overflow int (65535 × 65535), and int32/int64 arithmetic can overflow too:
+         *          both are undefined behaviour. Integers are therefore computed in the unsigned
+         *          type of the promoted width, which wraps by definition, and converted back to T
+         *          (keeps the low N bits, defined since C++20). Floating-point types use OP directly.
+         */
+        template< typename Op >
+        static T wrapOp(const T a, const T b, Op op)
+        {
+            if constexpr (std::is_integral_v<T>)
+            {
+                using U = std::make_unsigned_t<decltype(a + b)>;
+                return static_cast<T>(op(static_cast<U>(a), static_cast<U>(b)));
+            }
+            else
+                return static_cast<T>(op(a, b));
+        }
+
+        /**
+         * @brief a / d in the storage type T, with d != 0 (the callers reject or mask zero divisors).
+         * @details For signed integers, MIN / -1 overflows: undefined behaviour for int32/int64,
+         *          SIGFPE on x86. A division by -1 is therefore done as a negation in the unsigned
+         *          type of the promoted width, which wraps: MIN / -1 = MIN, the same two's complement
+         *          wrap-around as wrapOp. The divisor of the actual division is never -1, so the
+         *          select stays safe to vectorize. Unsigned and floating-point types divide directly.
+         */
+        static T wrapDiv(const T a, const T d)
+        {
+            if constexpr (std::is_integral_v<T> && std::is_signed_v<T>)
+            {
+                using U = std::make_unsigned_t<decltype(a / d)>;
+                const bool minus1 = (d == static_cast<T>(-1));
+                const T    q      = static_cast<T>(a / (minus1 ? static_cast<T>(1) : d));
+                return minus1 ? static_cast<T>(U(0) - static_cast<U>(q)) : q;
+            }
+            else
+                return static_cast<T>(a / d);
+        }
+
     public:
 
 #pragma region * array manipulation
@@ -2932,11 +3057,7 @@ namespace DSL
         if(!safe_cast_check_scalar<S, T>(val))
             throw FITSexception(SHARED_BADARG, "FITSimg<T>::operator*=", "unsafe conversion from scalar to storage type");
 
-        T v=0;
-        if constexpr (std::is_floating_point_v<S> && std::is_integral_v<T>)
-            v += static_cast<T>(val+0.5);
-        else
-            v += static_cast<T>(val);
+        const T v = toStorage(val);
 
         WithTypedData<T>([&](std::valarray<T>& arr)
             {
@@ -2945,9 +3066,20 @@ namespace DSL
                     return;
                 if(mask.size() != n)
                     throw FITSexception(SHARED_BADARG,"FITScube::operator*=","mask/data size mismatch");
-                
-                std::valarray<bool> keep = !mask; 
-                arr[keep] = ((std::valarray<T>)arr[keep]) * v; // branchless version
+
+                T* const          a   = &arr[0];
+                const bool* const msk = &mask[0];
+                ForEachChunk(n, ScalarParallelThreshold(), [=](size_t begin, size_t end)
+                {
+                    // local copies: in the std::async threads the closure is reached through a
+                    // reference, a store to pa[i] could then alias the captured v (same type T),
+                    // and clang does not vectorize the loop
+                    T* const          pa = a;
+                    const bool* const pm = msk;
+                    const T           s  = v;
+                    for(size_t i = begin; i < end; ++i)
+                        pa[i] = pm[i] ? pa[i] : wrapOp(pa[i], s, std::multiplies<>());
+                });
             });
     }
     
@@ -2967,14 +3099,10 @@ namespace DSL
         if(!safe_cast_check_scalar<S, T>(val))
             throw FITSexception(SHARED_BADARG, "FITSimg<T>::operator/=", "unsafe conversion from scalar to storage type");
 
-        if (val == static_cast<S>(0))
+        // test the converted divisor: for an integer T, 0.4 converts to 0
+        const T v = toStorage(val);
+        if (v == static_cast<T>(0))
             throw FITSexception(SHARED_BADARG, "FITSimg<T>::operator/=", "division by zero");
-
-        T v=0;
-        if constexpr (std::is_floating_point_v<S> && std::is_integral_v<T>)
-            v += static_cast<T>(val+0.5);
-        else
-            v += static_cast<T>(val);
 
         WithTypedData<T>([&](std::valarray<T>& arr)
         {
@@ -2984,8 +3112,19 @@ namespace DSL
             if(mask.size() != n)
                 throw FITSexception(SHARED_BADARG,"FITScube::operator/=","mask/data size mismatch");
 
-            std::valarray<bool> keep = !mask; 
-            arr[keep] = ((std::valarray<T>)arr[keep]) / v; // branchless version
+            T* const          a   = &arr[0];
+            const bool* const msk = &mask[0];
+            ForEachChunk(n, ScalarParallelThreshold(), [=](size_t begin, size_t end)
+            {
+                // local copies: in the std::async threads the closure is reached through a
+                // reference, a store to pa[i] could then alias the captured v (same type T),
+                // and clang does not vectorize the loop
+                T* const          pa = a;
+                const bool* const pm = msk;
+                const T           s  = v;
+                for(size_t i = begin; i < end; ++i)
+                    pa[i] = pm[i] ? pa[i] : wrapDiv(pa[i], s);
+            });
         });
     }
     
@@ -3004,12 +3143,8 @@ namespace DSL
 
         if(!safe_cast_check_scalar<S, T>(val))
             throw FITSexception(SHARED_BADARG, "FITSimg<T>::operator+=", "unsafe conversion from scalar to storage type");
-        
-        T v=0;
-        if constexpr (std::is_floating_point_v<S> && std::is_integral_v<T>)
-            v += static_cast<T>(val+0.5);
-        else
-            v += static_cast<T>(val);
+
+        const T v = toStorage(val);
 
         WithTypedData<T>([&](std::valarray<T>& arr)
         {
@@ -3019,8 +3154,19 @@ namespace DSL
             if(mask.size() != n)
                 throw FITSexception(SHARED_BADARG,"FITScube::operator+=","mask/data size mismatch");
 
-            std::valarray<bool> keep = !mask; 
-            arr[keep] = ((std::valarray<T>)arr[keep]) + v; // branchless version
+            T* const          a   = &arr[0];
+            const bool* const msk = &mask[0];
+            ForEachChunk(n, ScalarParallelThreshold(), [=](size_t begin, size_t end)
+            {
+                // local copies: in the std::async threads the closure is reached through a
+                // reference, a store to pa[i] could then alias the captured v (same type T),
+                // and clang does not vectorize the loop
+                T* const          pa = a;
+                const bool* const pm = msk;
+                const T           s  = v;
+                for(size_t i = begin; i < end; ++i)
+                    pa[i] = pm[i] ? pa[i] : wrapOp(pa[i], s, std::plus<>());
+            });
         });
     }
     
@@ -3040,12 +3186,8 @@ namespace DSL
         if(!safe_cast_check_scalar<S, T>(val))
             throw FITSexception(SHARED_BADARG, "FITSimg<T>::operator-=", "unsafe conversion from scalar to storage type");
 
-        T v=0;
-        if constexpr (std::is_floating_point_v<S> && std::is_integral_v<T>)
-            v += static_cast<T>(val+0.5);
-        else
-            v += static_cast<T>(val);
-    
+        const T v = toStorage(val);
+
         WithTypedData<T>([&](std::valarray<T>& arr)
         {
             const size_t n = arr.size();
@@ -3054,8 +3196,19 @@ namespace DSL
             if(mask.size() != n)
                 throw FITSexception(SHARED_BADARG,"FITScube::operator-=","mask/data size mismatch");
 
-            std::valarray<bool> keep = !mask; 
-            arr[keep] = ((std::valarray<T>)arr[keep]) - v; // branchless version
+            T* const          a   = &arr[0];
+            const bool* const msk = &mask[0];
+            ForEachChunk(n, ScalarParallelThreshold(), [=](size_t begin, size_t end)
+            {
+                // local copies: in the std::async threads the closure is reached through a
+                // reference, a store to pa[i] could then alias the captured v (same type T),
+                // and clang does not vectorize the loop
+                T* const          pa = a;
+                const bool* const pm = msk;
+                const T           s  = v;
+                for(size_t i = begin; i < end; ++i)
+                    pa[i] = pm[i] ? pa[i] : wrapOp(pa[i], s, std::minus<>());
+            });
         });
     }
     
@@ -3081,12 +3234,21 @@ namespace DSL
             if(mask.size() != n)
                 throw FITSexception(SHARED_BADARG,"FITScube::operator*=","mask/data size mismatch");
 
-            std::valarray<bool> keep = !mask;
-            for (size_t i = 0; i < n; ++i)
+            T* const          a   = &arr[0];
+            const S* const    b   = &val[0];
+            const bool* const msk = &mask[0];
+            ForEachChunk(n, ArrayParallelThreshold(), [=](size_t begin, size_t end)
             {
-                if(keep[i])
-                    arr[i] = arr[i] * static_cast<T>(val[i]); // safe conversion
-            }
+                for(size_t i = begin; i < end; ++i)
+                {
+                    // read every operand before the select: a load done only in the unmasked
+                    // branch stops clang from vectorizing the loop
+                    const bool skip = msk[i];
+                    const T    ai   = a[i];
+                    const T    bv   = toStorage(b[i]);
+                    a[i] = skip ? ai : wrapOp(ai, bv, std::multiplies<>());
+                }
+            });
         });
     }
     
@@ -3111,14 +3273,24 @@ namespace DSL
 
             if(mask.size() != n)
                 throw FITSexception(SHARED_BADARG,"FITScube::operator/=","mask/data size mismatch");
-            
-            std::valarray<bool> keep = !mask; 
 
-            for (size_t i = 0; i < n; ++i)
+            // A pixel whose converted divisor is 0 is masked and left unchanged (same rule as
+            // operator/=(const FITSimg<S>&)). The divisor is replaced by 1 there, so the
+            // branchless loop never divides by zero.
+            T* const       a   = &arr[0];
+            const S* const b   = &val[0];
+            bool* const    msk = &mask[0];
+            ForEachChunk(n, ArrayParallelThreshold(), [=](size_t begin, size_t end)
             {
-                if(keep[i])
-                    arr[i] = arr[i] / static_cast<T>(val[i]); // safe conversion
-            }
+                for(size_t i = begin; i < end; ++i)
+                {
+                    const T    d    = toStorage(b[i]);
+                    const bool zero = (d == static_cast<T>(0));
+                    const bool skip = msk[i] | zero;
+                    msk[i] = skip;
+                    a[i]   = skip ? a[i] : wrapDiv(a[i], zero ? static_cast<T>(1) : d);
+                }
+            });
         });
     }
     
@@ -3139,17 +3311,26 @@ namespace DSL
             const size_t n = arr.size();
             const size_t m = val.size();
             if(n == 0 || m == 0 || n != m)
-                throw FITSexception(SHARED_BADARG,"FITScube::operator/=","array size mismatch");
+                throw FITSexception(SHARED_BADARG,"FITScube::operator+=","array size mismatch");
 
             if(mask.size() != n)
-                throw FITSexception(SHARED_BADARG,"FITScube::operator/=","mask/data size mismatch");
+                throw FITSexception(SHARED_BADARG,"FITScube::operator+=","mask/data size mismatch");
 
-            std::valarray<bool> keep = !mask;
-            for (size_t i = 0; i < n; ++i)
+            T* const          a   = &arr[0];
+            const S* const    b   = &val[0];
+            const bool* const msk = &mask[0];
+            ForEachChunk(n, ArrayParallelThreshold(), [=](size_t begin, size_t end)
             {
-                if(keep[i])
-                    arr[i] = arr[i] + static_cast<T>(val[i]); // safe conversion
-            }
+                for(size_t i = begin; i < end; ++i)
+                {
+                    // read every operand before the select: a load done only in the unmasked
+                    // branch stops clang from vectorizing the loop
+                    const bool skip = msk[i];
+                    const T    ai   = a[i];
+                    const T    bv   = toStorage(b[i]);
+                    a[i] = skip ? ai : wrapOp(ai, bv, std::plus<>());
+                }
+            });
         });
     }
     
@@ -3170,17 +3351,26 @@ namespace DSL
             const size_t n = arr.size();
             const size_t m = val.size();
             if(n == 0 || m == 0 || n != m)
-                throw FITSexception(SHARED_BADARG,"FITScube::operator/=","array size mismatch");
+                throw FITSexception(SHARED_BADARG,"FITScube::operator-=","array size mismatch");
 
             if(mask.size() != n)
-                throw FITSexception(SHARED_BADARG,"FITScube::operator/=","mask/data size mismatch");
+                throw FITSexception(SHARED_BADARG,"FITScube::operator-=","mask/data size mismatch");
 
-            std::valarray<bool> keep = !mask; 
-            for (size_t i = 0; i < n; ++i)
+            T* const          a   = &arr[0];
+            const S* const    b   = &val[0];
+            const bool* const msk = &mask[0];
+            ForEachChunk(n, ArrayParallelThreshold(), [=](size_t begin, size_t end)
             {
-                if(keep[i])
-                    arr[i] = arr[i] - static_cast<T>(val[i]); // safe conversion
-            }
+                for(size_t i = begin; i < end; ++i)
+                {
+                    // read every operand before the select: a load done only in the unmasked
+                    // branch stops clang from vectorizing the loop
+                    const bool skip = msk[i];
+                    const T    ai   = a[i];
+                    const T    bv   = toStorage(b[i]);
+                    a[i] = skip ? ai : wrapOp(ai, bv, std::minus<>());
+                }
+            });
         });
     }
 
@@ -3197,20 +3387,42 @@ namespace DSL
         // compile-time quick check (gives clearer diagnostics)
         static_assert(std::is_convertible_v<S, T> || std::is_same_v<S,T>, "Scalar type S is not convertible to storage type T");
 
-        if(data == nullptr || img.template GetData<S>() == nullptr || mask.size() == 0 || img.GetMask().size() == 0)
+        const std::valarray<S>* otherData = img.template GetData<S>();
+        const pxMask&           otherMask = MaskOf(img);
+
+        if(data == nullptr || otherData == nullptr || mask.size() == 0 || otherMask.size() == 0)
             throw FITSexception(SHARED_NULPTR,"FITSimg<T>::operator*=","missing data");
 
-        if(mask.size() != img.GetMask().size() || data->size() != img.template GetData<S>()->size())
+        if(mask.size() != otherMask.size() || data->size() != otherData->size())
             throw FITSexception(SHARED_BADARG,"FITSimg<T>::operator*=","mask/data size mismatch");
 
-        const std::valarray<S>* otherData = img.template GetData<S>();
-
-        if(otherData)
+        WithTypedData<T>([&](std::valarray<T>& arr)
         {
-            mask |= img.GetMask();
-            this->template operator*= (*otherData);
-            return;
-        }
+            const size_t n = arr.size();
+            if(n == 0)
+                return;
+            if(mask.size() != n)
+                throw FITSexception(SHARED_BADARG,"FITSimg<T>::operator*=","mask/data size mismatch");
+
+            // this->mask |= img.mask, fused with the product in one pass
+            T* const          a   = &arr[0];
+            const S* const    b   = &(*otherData)[0];
+            bool* const       msk = &mask[0];
+            const bool* const om  = &otherMask[0];
+            ForEachChunk(n, ArrayParallelThreshold(), [=](size_t begin, size_t end)
+            {
+                for(size_t i = begin; i < end; ++i)
+                {
+                    // read every operand before the select: a load done only in the unmasked
+                    // branch stops clang from vectorizing the loop
+                    const bool skip = msk[i] | om[i];
+                    const T    ai   = a[i];
+                    const T    bv   = toStorage(b[i]);
+                    msk[i] = skip;
+                    a[i]   = skip ? ai : wrapOp(ai, bv, std::multiplies<>());
+                }
+            });
+        });
     }
     
     /**
@@ -3225,21 +3437,41 @@ namespace DSL
         // compile-time quick check (gives clearer diagnostics)
         static_assert(std::is_convertible_v<S, T> || std::is_same_v<S,T>, "Scalar type S is not convertible to storage type T");
 
-        if(data == nullptr || img.template GetData<S>() == nullptr || mask.size() == 0 || img.GetMask().size() == 0)
+        const std::valarray<S>* otherData = img.template GetData<S>();
+        const pxMask&           otherMask = MaskOf(img);
+
+        if(data == nullptr || otherData == nullptr || mask.size() == 0 || otherMask.size() == 0)
             throw FITSexception(SHARED_NULPTR,"FITSimg<T>::operator/=","missing data");
 
-        if(mask.size() != img.GetMask().size() || data->size() != img.template GetData<S>()->size())
+        if(mask.size() != otherMask.size() || data->size() != otherData->size())
             throw FITSexception(SHARED_BADARG,"FITSimg<T>::operator/=","mask/data size mismatch");
 
-        const std::valarray<S>* otherData = img.template GetData<S>();
-
-        if(otherData)
+        WithTypedData<T>([&](std::valarray<T>& arr)
         {
-            mask |= img.GetMask();
-            mask |= ( *otherData == static_cast<S>(0) ); // also mask where divisor is zero
-            this->template operator/= (*otherData);
-            return;
-        }
+            const size_t n = arr.size();
+            if(n == 0)
+                return;
+            if(mask.size() != n)
+                throw FITSexception(SHARED_BADARG,"FITSimg<T>::operator/=","mask/data size mismatch");
+
+            // this->mask |= img.mask | (converted divisor == 0), fused with the quotient in one pass.
+            // The divisor is replaced by 1 where it is 0, so the branchless loop never divides by zero.
+            T* const          a   = &arr[0];
+            const S* const    b   = &(*otherData)[0];
+            bool* const       msk = &mask[0];
+            const bool* const om  = &otherMask[0];
+            ForEachChunk(n, ArrayParallelThreshold(), [=](size_t begin, size_t end)
+            {
+                for(size_t i = begin; i < end; ++i)
+                {
+                    const T    d    = toStorage(b[i]);
+                    const bool zero = (d == static_cast<T>(0));
+                    const bool skip = msk[i] | om[i] | zero;
+                    msk[i] = skip;
+                    a[i]   = skip ? a[i] : wrapDiv(a[i], zero ? static_cast<T>(1) : d);
+                }
+            });
+        });
     }
     
     /**
@@ -3254,20 +3486,42 @@ namespace DSL
         // compile-time quick check (gives clearer diagnostics)
         static_assert(std::is_convertible_v<S, T> || std::is_same_v<S,T>, "Scalar type S is not convertible to storage type T");
 
-        if(data == nullptr || img.template GetData<S>() == nullptr || mask.size() == 0 || img.GetMask().size() == 0)
+        const std::valarray<S>* otherData = img.template GetData<S>();
+        const pxMask&           otherMask = MaskOf(img);
+
+        if(data == nullptr || otherData == nullptr || mask.size() == 0 || otherMask.size() == 0)
             throw FITSexception(SHARED_NULPTR,"FITSimg<T>::operator+=","missing data");
 
-        if(mask.size() != img.GetMask().size() || data->size() != img.template GetData<S>()->size())
+        if(mask.size() != otherMask.size() || data->size() != otherData->size())
             throw FITSexception(SHARED_BADARG,"FITSimg<T>::operator+=","mask/data size mismatch");
 
-        const std::valarray<S>* otherData = img.template GetData<S>();
-
-        if(otherData)
+        WithTypedData<T>([&](std::valarray<T>& arr)
         {
-            mask |= img.GetMask();
-            this->template operator+= (*otherData);
-            return;
-        }
+            const size_t n = arr.size();
+            if(n == 0)
+                return;
+            if(mask.size() != n)
+                throw FITSexception(SHARED_BADARG,"FITSimg<T>::operator+=","mask/data size mismatch");
+
+            // this->mask |= img.mask, fused with the sum in one pass
+            T* const          a   = &arr[0];
+            const S* const    b   = &(*otherData)[0];
+            bool* const       msk = &mask[0];
+            const bool* const om  = &otherMask[0];
+            ForEachChunk(n, ArrayParallelThreshold(), [=](size_t begin, size_t end)
+            {
+                for(size_t i = begin; i < end; ++i)
+                {
+                    // read every operand before the select: a load done only in the unmasked
+                    // branch stops clang from vectorizing the loop
+                    const bool skip = msk[i] | om[i];
+                    const T    ai   = a[i];
+                    const T    bv   = toStorage(b[i]);
+                    msk[i] = skip;
+                    a[i]   = skip ? ai : wrapOp(ai, bv, std::plus<>());
+                }
+            });
+        });
     }
     
     /**
@@ -3282,20 +3536,42 @@ namespace DSL
         // compile-time quick check (gives clearer diagnostics)
         static_assert(std::is_convertible_v<S, T> || std::is_same_v<S,T>, "Scalar type S is not convertible to storage type T");
 
-        if(data == nullptr || img.template GetData<S>() == nullptr || mask.size() == 0 || img.GetMask().size() == 0)
+        const std::valarray<S>* otherData = img.template GetData<S>();
+        const pxMask&           otherMask = MaskOf(img);
+
+        if(data == nullptr || otherData == nullptr || mask.size() == 0 || otherMask.size() == 0)
             throw FITSexception(SHARED_NULPTR,"FITSimg<T>::operator-=","missing data");
 
-        if(mask.size() != img.GetMask().size() || data->size() != img.template GetData<S>()->size())
+        if(mask.size() != otherMask.size() || data->size() != otherData->size())
             throw FITSexception(SHARED_BADARG,"FITSimg<T>::operator-=","mask/data size mismatch");
 
-        const std::valarray<S>* otherData = img.template GetData<S>();
-
-        if(otherData)
+        WithTypedData<T>([&](std::valarray<T>& arr)
         {
-            mask |= img.GetMask();
-            this->template operator-= (*otherData);
-            return;
-        }
+            const size_t n = arr.size();
+            if(n == 0)
+                return;
+            if(mask.size() != n)
+                throw FITSexception(SHARED_BADARG,"FITSimg<T>::operator-=","mask/data size mismatch");
+
+            // this->mask |= img.mask, fused with the difference in one pass
+            T* const          a   = &arr[0];
+            const S* const    b   = &(*otherData)[0];
+            bool* const       msk = &mask[0];
+            const bool* const om  = &otherMask[0];
+            ForEachChunk(n, ArrayParallelThreshold(), [=](size_t begin, size_t end)
+            {
+                for(size_t i = begin; i < end; ++i)
+                {
+                    // read every operand before the select: a load done only in the unmasked
+                    // branch stops clang from vectorizing the loop
+                    const bool skip = msk[i] | om[i];
+                    const T    ai   = a[i];
+                    const T    bv   = toStorage(b[i]);
+                    msk[i] = skip;
+                    a[i]   = skip ? ai : wrapOp(ai, bv, std::minus<>());
+                }
+            });
+        });
     }
 
     /**
