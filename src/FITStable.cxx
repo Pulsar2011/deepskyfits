@@ -1028,9 +1028,11 @@ namespace DSL
             throw FITSexception(FILE_NOT_OPENED,"FITScolumn<uint16Vector>","write");
 
         if(data.empty())
+        {
             throw FITSexception(NOT_TABLE,"FITScolumn<uint16Vector>","write");
+        }
         
-            const int64_t nelem = getNelem();
+        const int64_t nelem = getNelem();
         uint16_t* buffer = new uint16_t[nelem];
         int tbl_status = 0;
         size_t row=0;
