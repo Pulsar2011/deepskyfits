@@ -911,7 +911,9 @@ namespace DSL
             throw FITSexception(FILE_NOT_OPENED,"FITScolumn<int8Vector>","write");
         
         if(data.empty())
+        {
             throw FITSexception(NOT_TABLE,"FITScolumn<int8Vector>","write");
+        }
 
         const int64_t nelem = getNelem();
         int8_t* buffer = new int8_t[nelem];
