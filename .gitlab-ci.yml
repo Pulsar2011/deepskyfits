@@ -37,7 +37,7 @@ build:
   script:
     # Same presets as on the workstations (CMakePresets.json): Release build in build/
     - cmake --preset default -DCI_CIWORKER=ON
-    - cmake --build --preset default --parallel 4
+    - cmake --build --preset default --verbose --parallel 1 
   artifacts:
     expire_in: 8 hrs
     paths:
