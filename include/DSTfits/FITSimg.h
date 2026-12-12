@@ -94,47 +94,31 @@ namespace DSL
         static const pxMask& MaskOf(const FITScube& cube) { return cube.mask; }
 
         /**
-         * @brief Run fn(begin, end) over the index range [0, n).
+         * @brief Worker run by ForEachChunk on the index range [begin, end).
+         * @details A non-capturing lambda converts to it. context points to a struct on the stack
+         *          of the caller that holds what a capture list would hold (data pointers, scalar
+         *          operand). The worker copies these fields into local variables before its loop:
+         *          read through the context, a store to a[i] could alias them (a field of type T,
+         *          or any field when T is a character type) and the loop would not be vectorized.
+         */
+        using ChunkFunction = void (*)(const void* context, size_t begin, size_t end);
+
+        /**
+         * @brief Run fn(context, begin, end) over the index range [0, n).
          * @details When n >= threshold, the range is split into hardware_concurrency()
          *          contiguous chunks: the first one runs on the calling thread, the others through
-         *          std::async. Below the threshold, fn(0, n) runs once on the calling thread.
+         *          std::async. Below the threshold, fn(context, 0, n) runs once on the calling thread.
          *          Chunks never overlap, so fn may write element i of any array without locking.
+         *          Every chunk has ended when ForEachChunk returns, so context may live on the stack
+         *          of the caller. Not a template: the scheduler and its std::async state are compiled
+         *          once, in FITSimg.cxx, whatever the worker.
          * @param n         Number of elements.
          * @param threshold Element count from which the range is split (ScalarParallelThreshold()
          *                  or ArrayParallelThreshold()).
-         * @param fn        Callable taking (size_t begin, size_t end).
+         * @param fn        Worker, called with context and the bounds of each chunk.
+         * @param context   Data of the worker, passed unchanged to every call of fn.
          */
-        template<typename Fn>
-        static void ForEachChunk(const size_t n, const size_t threshold, Fn&& fn)
-        {
-            if(n == 0)
-                return;
-
-            const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
-            if(hw == 1 || n < threshold)
-            {
-                fn(size_t{0}, n);
-                return;
-            }
-
-            const size_t chunks    = std::min(hw, n);
-            const size_t chunkSize = (n + chunks - 1) / chunks;
-
-            std::vector< std::future<void> > futs;
-            futs.reserve(chunks - 1);
-            for(size_t c = 1; c < chunks; ++c)
-            {
-                const size_t begin = c * chunkSize;
-                if(begin >= n)
-                    break;
-                const size_t end = std::min(n, begin + chunkSize);
-                futs.emplace_back(std::async(std::launch::async, [&fn, begin, end]{ fn(begin, end); }));
-            }
-
-            fn(size_t{0}, std::min(n, chunkSize));   // first chunk on the calling thread
-            for(auto& f : futs)
-                f.get();
-        }
+        static void ForEachChunk(const size_t n, const size_t threshold, ChunkFunction fn, const void* context);
 
 #pragma endregion
 #pragma region * Protected member function
@@ -849,6 +833,19 @@ namespace DSL
             else
                 return static_cast<T>(a / d);
         }
+
+        /**
+         * @brief Kernels of the scalar operators: data[i] = data[i] OP v for every unmasked pixel.
+         * @details The template operators convert their operand to T (toStorage) before the call,
+         *          so the loop depends on T only: one kernel per operation and storage type, instead
+         *          of one per operand type S. Defined in FITSimg.cxx, where template class FITSimg<T>
+         *          instantiates them; the other translation units call that definition.
+         * @param v Operand, already converted to the storage type T.
+         */
+        void ScalarAdd(const T v);
+        void ScalarSub(const T v);
+        void ScalarMul(const T v);
+        void ScalarDiv(const T v);   ///< v != 0: operator/= rejects a zero converted divisor before the call
 
     public:
 
@@ -3057,30 +3054,8 @@ namespace DSL
         if(!safe_cast_check_scalar<S, T>(val))
             throw FITSexception(SHARED_BADARG, "FITSimg<T>::operator*=", "unsafe conversion from scalar to storage type");
 
-        const T v = toStorage(val);
-
-        WithTypedData<T>([&](std::valarray<T>& arr)
-            {
-                const size_t n = arr.size();
-                if(n == 0)
-                    return;
-                if(mask.size() != n)
-                    throw FITSexception(SHARED_BADARG,"FITScube::operator*=","mask/data size mismatch");
-
-                T* const          a   = &arr[0];
-                const bool* const msk = &mask[0];
-                ForEachChunk(n, ScalarParallelThreshold(), [=](size_t begin, size_t end)
-                {
-                    // local copies: in the std::async threads the closure is reached through a
-                    // reference, a store to pa[i] could then alias the captured v (same type T),
-                    // and clang does not vectorize the loop
-                    T* const          pa = a;
-                    const bool* const pm = msk;
-                    const T           s  = v;
-                    for(size_t i = begin; i < end; ++i)
-                        pa[i] = pm[i] ? pa[i] : wrapOp(pa[i], s, std::multiplies<>());
-                });
-            });
+        // the loop depends on T only: one kernel per T, defined in FITSimg.cxx
+        ScalarMul(toStorage(val));
     }
     
     /**
@@ -3104,28 +3079,8 @@ namespace DSL
         if (v == static_cast<T>(0))
             throw FITSexception(SHARED_BADARG, "FITSimg<T>::operator/=", "division by zero");
 
-        WithTypedData<T>([&](std::valarray<T>& arr)
-        {
-            const size_t n = arr.size();
-            if(n == 0)
-                return;
-            if(mask.size() != n)
-                throw FITSexception(SHARED_BADARG,"FITScube::operator/=","mask/data size mismatch");
-
-            T* const          a   = &arr[0];
-            const bool* const msk = &mask[0];
-            ForEachChunk(n, ScalarParallelThreshold(), [=](size_t begin, size_t end)
-            {
-                // local copies: in the std::async threads the closure is reached through a
-                // reference, a store to pa[i] could then alias the captured v (same type T),
-                // and clang does not vectorize the loop
-                T* const          pa = a;
-                const bool* const pm = msk;
-                const T           s  = v;
-                for(size_t i = begin; i < end; ++i)
-                    pa[i] = pm[i] ? pa[i] : wrapDiv(pa[i], s);
-            });
-        });
+        // the loop depends on T only: one kernel per T, defined in FITSimg.cxx
+        ScalarDiv(v);
     }
     
     
@@ -3144,30 +3099,8 @@ namespace DSL
         if(!safe_cast_check_scalar<S, T>(val))
             throw FITSexception(SHARED_BADARG, "FITSimg<T>::operator+=", "unsafe conversion from scalar to storage type");
 
-        const T v = toStorage(val);
-
-        WithTypedData<T>([&](std::valarray<T>& arr)
-        {
-            const size_t n = arr.size();
-            if(n == 0)
-                return;
-            if(mask.size() != n)
-                throw FITSexception(SHARED_BADARG,"FITScube::operator+=","mask/data size mismatch");
-
-            T* const          a   = &arr[0];
-            const bool* const msk = &mask[0];
-            ForEachChunk(n, ScalarParallelThreshold(), [=](size_t begin, size_t end)
-            {
-                // local copies: in the std::async threads the closure is reached through a
-                // reference, a store to pa[i] could then alias the captured v (same type T),
-                // and clang does not vectorize the loop
-                T* const          pa = a;
-                const bool* const pm = msk;
-                const T           s  = v;
-                for(size_t i = begin; i < end; ++i)
-                    pa[i] = pm[i] ? pa[i] : wrapOp(pa[i], s, std::plus<>());
-            });
-        });
+        // the loop depends on T only: one kernel per T, defined in FITSimg.cxx
+        ScalarAdd(toStorage(val));
     }
     
     
@@ -3186,30 +3119,8 @@ namespace DSL
         if(!safe_cast_check_scalar<S, T>(val))
             throw FITSexception(SHARED_BADARG, "FITSimg<T>::operator-=", "unsafe conversion from scalar to storage type");
 
-        const T v = toStorage(val);
-
-        WithTypedData<T>([&](std::valarray<T>& arr)
-        {
-            const size_t n = arr.size();
-            if(n == 0)
-                return;
-            if(mask.size() != n)
-                throw FITSexception(SHARED_BADARG,"FITScube::operator-=","mask/data size mismatch");
-
-            T* const          a   = &arr[0];
-            const bool* const msk = &mask[0];
-            ForEachChunk(n, ScalarParallelThreshold(), [=](size_t begin, size_t end)
-            {
-                // local copies: in the std::async threads the closure is reached through a
-                // reference, a store to pa[i] could then alias the captured v (same type T),
-                // and clang does not vectorize the loop
-                T* const          pa = a;
-                const bool* const pm = msk;
-                const T           s  = v;
-                for(size_t i = begin; i < end; ++i)
-                    pa[i] = pm[i] ? pa[i] : wrapOp(pa[i], s, std::minus<>());
-            });
-        });
+        // the loop depends on T only: one kernel per T, defined in FITSimg.cxx
+        ScalarSub(toStorage(val));
     }
     
     /**
@@ -3234,21 +3145,28 @@ namespace DSL
             if(mask.size() != n)
                 throw FITSexception(SHARED_BADARG,"FITScube::operator*=","mask/data size mismatch");
 
-            T* const          a   = &arr[0];
-            const S* const    b   = &val[0];
-            const bool* const msk = &mask[0];
-            ForEachChunk(n, ArrayParallelThreshold(), [=](size_t begin, size_t end)
+            struct Context { T* a; const S* b; const bool* msk; };   // what a capture list would hold
+            const Context ctx{ &arr[0], &val[0], &mask[0] };
+
+            const ChunkFunction worker = [](const void* raw, size_t begin, size_t end)
             {
+                // local copies first: read through the context, a store to a[i] could alias its
+                // fields (any field when T is a character type) and clang would not vectorize the loop
+                const Context&    c   = *static_cast<const Context*>(raw);
+                T* const          a   = c.a;
+                const S* const    b   = c.b;
+                const bool* const msk = c.msk;
                 for(size_t i = begin; i < end; ++i)
                 {
                     // read every operand before the select: a load done only in the unmasked
                     // branch stops clang from vectorizing the loop
                     const bool skip = msk[i];
                     const T    ai   = a[i];
-                    const T    bv   = toStorage(b[i]);
-                    a[i] = skip ? ai : wrapOp(ai, bv, std::multiplies<>());
+                    const T    bv   = FITSimg<T>::toStorage(b[i]);
+                    a[i] = skip ? ai : FITSimg<T>::wrapOp(ai, bv, std::multiplies<>());
                 }
-            });
+            };
+            ForEachChunk(n, ArrayParallelThreshold(), worker, &ctx);
         });
     }
     
@@ -3277,20 +3195,27 @@ namespace DSL
             // A pixel whose converted divisor is 0 is masked and left unchanged (same rule as
             // operator/=(const FITSimg<S>&)). The divisor is replaced by 1 there, so the
             // branchless loop never divides by zero.
-            T* const       a   = &arr[0];
-            const S* const b   = &val[0];
-            bool* const    msk = &mask[0];
-            ForEachChunk(n, ArrayParallelThreshold(), [=](size_t begin, size_t end)
+            struct Context { T* a; const S* b; bool* msk; };   // what a capture list would hold
+            const Context ctx{ &arr[0], &val[0], &mask[0] };
+
+            const ChunkFunction worker = [](const void* raw, size_t begin, size_t end)
             {
+                // local copies first: read through the context, a store to a[i] could alias its
+                // fields (any field when T is a character type) and clang would not vectorize the loop
+                const Context& c   = *static_cast<const Context*>(raw);
+                T* const       a   = c.a;
+                const S* const b   = c.b;
+                bool* const    msk = c.msk;
                 for(size_t i = begin; i < end; ++i)
                 {
-                    const T    d    = toStorage(b[i]);
+                    const T    d    = FITSimg<T>::toStorage(b[i]);
                     const bool zero = (d == static_cast<T>(0));
                     const bool skip = msk[i] | zero;
                     msk[i] = skip;
-                    a[i]   = skip ? a[i] : wrapDiv(a[i], zero ? static_cast<T>(1) : d);
+                    a[i]   = skip ? a[i] : FITSimg<T>::wrapDiv(a[i], zero ? static_cast<T>(1) : d);
                 }
-            });
+            };
+            ForEachChunk(n, ArrayParallelThreshold(), worker, &ctx);
         });
     }
     
@@ -3316,21 +3241,28 @@ namespace DSL
             if(mask.size() != n)
                 throw FITSexception(SHARED_BADARG,"FITScube::operator+=","mask/data size mismatch");
 
-            T* const          a   = &arr[0];
-            const S* const    b   = &val[0];
-            const bool* const msk = &mask[0];
-            ForEachChunk(n, ArrayParallelThreshold(), [=](size_t begin, size_t end)
+            struct Context { T* a; const S* b; const bool* msk; };   // what a capture list would hold
+            const Context ctx{ &arr[0], &val[0], &mask[0] };
+
+            const ChunkFunction worker = [](const void* raw, size_t begin, size_t end)
             {
+                // local copies first: read through the context, a store to a[i] could alias its
+                // fields (any field when T is a character type) and clang would not vectorize the loop
+                const Context&    c   = *static_cast<const Context*>(raw);
+                T* const          a   = c.a;
+                const S* const    b   = c.b;
+                const bool* const msk = c.msk;
                 for(size_t i = begin; i < end; ++i)
                 {
                     // read every operand before the select: a load done only in the unmasked
                     // branch stops clang from vectorizing the loop
                     const bool skip = msk[i];
                     const T    ai   = a[i];
-                    const T    bv   = toStorage(b[i]);
-                    a[i] = skip ? ai : wrapOp(ai, bv, std::plus<>());
+                    const T    bv   = FITSimg<T>::toStorage(b[i]);
+                    a[i] = skip ? ai : FITSimg<T>::wrapOp(ai, bv, std::plus<>());
                 }
-            });
+            };
+            ForEachChunk(n, ArrayParallelThreshold(), worker, &ctx);
         });
     }
     
@@ -3356,21 +3288,28 @@ namespace DSL
             if(mask.size() != n)
                 throw FITSexception(SHARED_BADARG,"FITScube::operator-=","mask/data size mismatch");
 
-            T* const          a   = &arr[0];
-            const S* const    b   = &val[0];
-            const bool* const msk = &mask[0];
-            ForEachChunk(n, ArrayParallelThreshold(), [=](size_t begin, size_t end)
+            struct Context { T* a; const S* b; const bool* msk; };   // what a capture list would hold
+            const Context ctx{ &arr[0], &val[0], &mask[0] };
+
+            const ChunkFunction worker = [](const void* raw, size_t begin, size_t end)
             {
+                // local copies first: read through the context, a store to a[i] could alias its
+                // fields (any field when T is a character type) and clang would not vectorize the loop
+                const Context&    c   = *static_cast<const Context*>(raw);
+                T* const          a   = c.a;
+                const S* const    b   = c.b;
+                const bool* const msk = c.msk;
                 for(size_t i = begin; i < end; ++i)
                 {
                     // read every operand before the select: a load done only in the unmasked
                     // branch stops clang from vectorizing the loop
                     const bool skip = msk[i];
                     const T    ai   = a[i];
-                    const T    bv   = toStorage(b[i]);
-                    a[i] = skip ? ai : wrapOp(ai, bv, std::minus<>());
+                    const T    bv   = FITSimg<T>::toStorage(b[i]);
+                    a[i] = skip ? ai : FITSimg<T>::wrapOp(ai, bv, std::minus<>());
                 }
-            });
+            };
+            ForEachChunk(n, ArrayParallelThreshold(), worker, &ctx);
         });
     }
 
@@ -3405,23 +3344,30 @@ namespace DSL
                 throw FITSexception(SHARED_BADARG,"FITSimg<T>::operator*=","mask/data size mismatch");
 
             // this->mask |= img.mask, fused with the product in one pass
-            T* const          a   = &arr[0];
-            const S* const    b   = &(*otherData)[0];
-            bool* const       msk = &mask[0];
-            const bool* const om  = &otherMask[0];
-            ForEachChunk(n, ArrayParallelThreshold(), [=](size_t begin, size_t end)
+            struct Context { T* a; const S* b; bool* msk; const bool* om; };   // what a capture list would hold
+            const Context ctx{ &arr[0], &(*otherData)[0], &mask[0], &otherMask[0] };
+
+            const ChunkFunction worker = [](const void* raw, size_t begin, size_t end)
             {
+                // local copies first: read through the context, a store to a[i] could alias its
+                // fields (any field when T is a character type) and clang would not vectorize the loop
+                const Context&    c   = *static_cast<const Context*>(raw);
+                T* const          a   = c.a;
+                const S* const    b   = c.b;
+                bool* const       msk = c.msk;
+                const bool* const om  = c.om;
                 for(size_t i = begin; i < end; ++i)
                 {
                     // read every operand before the select: a load done only in the unmasked
                     // branch stops clang from vectorizing the loop
                     const bool skip = msk[i] | om[i];
                     const T    ai   = a[i];
-                    const T    bv   = toStorage(b[i]);
+                    const T    bv   = FITSimg<T>::toStorage(b[i]);
                     msk[i] = skip;
-                    a[i]   = skip ? ai : wrapOp(ai, bv, std::multiplies<>());
+                    a[i]   = skip ? ai : FITSimg<T>::wrapOp(ai, bv, std::multiplies<>());
                 }
-            });
+            };
+            ForEachChunk(n, ArrayParallelThreshold(), worker, &ctx);
         });
     }
     
@@ -3456,21 +3402,28 @@ namespace DSL
 
             // this->mask |= img.mask | (converted divisor == 0), fused with the quotient in one pass.
             // The divisor is replaced by 1 where it is 0, so the branchless loop never divides by zero.
-            T* const          a   = &arr[0];
-            const S* const    b   = &(*otherData)[0];
-            bool* const       msk = &mask[0];
-            const bool* const om  = &otherMask[0];
-            ForEachChunk(n, ArrayParallelThreshold(), [=](size_t begin, size_t end)
+            struct Context { T* a; const S* b; bool* msk; const bool* om; };   // what a capture list would hold
+            const Context ctx{ &arr[0], &(*otherData)[0], &mask[0], &otherMask[0] };
+
+            const ChunkFunction worker = [](const void* raw, size_t begin, size_t end)
             {
+                // local copies first: read through the context, a store to a[i] could alias its
+                // fields (any field when T is a character type) and clang would not vectorize the loop
+                const Context&    c   = *static_cast<const Context*>(raw);
+                T* const          a   = c.a;
+                const S* const    b   = c.b;
+                bool* const       msk = c.msk;
+                const bool* const om  = c.om;
                 for(size_t i = begin; i < end; ++i)
                 {
-                    const T    d    = toStorage(b[i]);
+                    const T    d    = FITSimg<T>::toStorage(b[i]);
                     const bool zero = (d == static_cast<T>(0));
                     const bool skip = msk[i] | om[i] | zero;
                     msk[i] = skip;
-                    a[i]   = skip ? a[i] : wrapDiv(a[i], zero ? static_cast<T>(1) : d);
+                    a[i]   = skip ? a[i] : FITSimg<T>::wrapDiv(a[i], zero ? static_cast<T>(1) : d);
                 }
-            });
+            };
+            ForEachChunk(n, ArrayParallelThreshold(), worker, &ctx);
         });
     }
     
@@ -3504,23 +3457,30 @@ namespace DSL
                 throw FITSexception(SHARED_BADARG,"FITSimg<T>::operator+=","mask/data size mismatch");
 
             // this->mask |= img.mask, fused with the sum in one pass
-            T* const          a   = &arr[0];
-            const S* const    b   = &(*otherData)[0];
-            bool* const       msk = &mask[0];
-            const bool* const om  = &otherMask[0];
-            ForEachChunk(n, ArrayParallelThreshold(), [=](size_t begin, size_t end)
+            struct Context { T* a; const S* b; bool* msk; const bool* om; };   // what a capture list would hold
+            const Context ctx{ &arr[0], &(*otherData)[0], &mask[0], &otherMask[0] };
+
+            const ChunkFunction worker = [](const void* raw, size_t begin, size_t end)
             {
+                // local copies first: read through the context, a store to a[i] could alias its
+                // fields (any field when T is a character type) and clang would not vectorize the loop
+                const Context&    c   = *static_cast<const Context*>(raw);
+                T* const          a   = c.a;
+                const S* const    b   = c.b;
+                bool* const       msk = c.msk;
+                const bool* const om  = c.om;
                 for(size_t i = begin; i < end; ++i)
                 {
                     // read every operand before the select: a load done only in the unmasked
                     // branch stops clang from vectorizing the loop
                     const bool skip = msk[i] | om[i];
                     const T    ai   = a[i];
-                    const T    bv   = toStorage(b[i]);
+                    const T    bv   = FITSimg<T>::toStorage(b[i]);
                     msk[i] = skip;
-                    a[i]   = skip ? ai : wrapOp(ai, bv, std::plus<>());
+                    a[i]   = skip ? ai : FITSimg<T>::wrapOp(ai, bv, std::plus<>());
                 }
-            });
+            };
+            ForEachChunk(n, ArrayParallelThreshold(), worker, &ctx);
         });
     }
     
@@ -3554,23 +3514,30 @@ namespace DSL
                 throw FITSexception(SHARED_BADARG,"FITSimg<T>::operator-=","mask/data size mismatch");
 
             // this->mask |= img.mask, fused with the difference in one pass
-            T* const          a   = &arr[0];
-            const S* const    b   = &(*otherData)[0];
-            bool* const       msk = &mask[0];
-            const bool* const om  = &otherMask[0];
-            ForEachChunk(n, ArrayParallelThreshold(), [=](size_t begin, size_t end)
+            struct Context { T* a; const S* b; bool* msk; const bool* om; };   // what a capture list would hold
+            const Context ctx{ &arr[0], &(*otherData)[0], &mask[0], &otherMask[0] };
+
+            const ChunkFunction worker = [](const void* raw, size_t begin, size_t end)
             {
+                // local copies first: read through the context, a store to a[i] could alias its
+                // fields (any field when T is a character type) and clang would not vectorize the loop
+                const Context&    c   = *static_cast<const Context*>(raw);
+                T* const          a   = c.a;
+                const S* const    b   = c.b;
+                bool* const       msk = c.msk;
+                const bool* const om  = c.om;
                 for(size_t i = begin; i < end; ++i)
                 {
                     // read every operand before the select: a load done only in the unmasked
                     // branch stops clang from vectorizing the loop
                     const bool skip = msk[i] | om[i];
                     const T    ai   = a[i];
-                    const T    bv   = toStorage(b[i]);
+                    const T    bv   = FITSimg<T>::toStorage(b[i]);
                     msk[i] = skip;
-                    a[i]   = skip ? ai : wrapOp(ai, bv, std::minus<>());
+                    a[i]   = skip ? ai : FITSimg<T>::wrapOp(ai, bv, std::minus<>());
                 }
-            });
+            };
+            ForEachChunk(n, ArrayParallelThreshold(), worker, &ctx);
         });
     }
 
@@ -4651,6 +4618,20 @@ namespace DSL
     }
     
 #pragma endregion
+
+extern template class FITSimg<uint8_t>;
+extern template class FITSimg<int8_t>;
+extern template class FITSimg<int16_t>;
+extern template class FITSimg<uint16_t>;
+extern template class FITSimg<int32_t>;
+extern template class FITSimg<uint32_t>;
+extern template class FITSimg<int64_t>;
+extern template class FITSimg<uint64_t>;
+#if defined(__APPLE__)
+extern template class FITSimg<size_t>;
+#endif
+extern template class FITSimg<float>;
+extern template class FITSimg<double>;
 
 }
 

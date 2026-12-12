@@ -21,7 +21,7 @@ if(_src STREQUAL _bin)
         "    cmake --preset default        (or: cmake -B build)\n"
         "    cmake --build build -j\n"
         "    cmake --build build --target install\n"
-        "Other presets: debug (build-debug/), asan (build-asan/).\n"
+        "Other presets: debug (build-debug/), asan (build-asan/), time-trace (build-time-trace/).\n"
         "Or from a build directory: mkdir build && cd build && cmake .. && make")
 endif()
 
@@ -67,6 +67,7 @@ set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_SOURCE_DIR}/modules")
 #-------------------- Options
 option(WITH_ASAN   "Build DSTfits and its tests with AddressSanitizer" OFF)
 option(BUILD_TESTS "Build the GoogleTest suite" ON)
+option(DST_TIME_TRACE "Profile the compilation of FITSimg.cxx, FITSmanager.cxx and gTest_FitsImage.cxx, and the links of DSTfits and gTest_FitsImage (Clang, time-trace preset)" OFF)
 option(CI_CIWORKER "Build for the GitLab CI runner" OFF)
 option(WITH_DEBUG  "Deprecated: same as CMAKE_BUILD_TYPE=Debug and WITH_ASAN=ON (use the asan preset)" OFF)
 
@@ -149,6 +150,22 @@ add_compile_definitions("$<$<CONFIG:Debug>:__DEBUG__>")
 if(WITH_ASAN)
     add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address;-fno-omit-frame-pointer;-g>")
     add_link_options(-fsanitize=address)
+endif()
+
+# Compile-time profiling of three sources only. -ftime-trace writes <object>.json next to each
+# object file (CMakeFiles/<target>.dir/...), -ftime-report prints to the build output and
+# -fproc-stat-report appends one line per compilation (time, memory) to proc-stat.csv.
+if(DST_TIME_TRACE)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set_source_files_properties(
+            ${CMAKE_SOURCE_DIR}/src/FITSimg.cxx
+            ${CMAKE_SOURCE_DIR}/src/FITSmanager.cxx
+            ${CMAKE_SOURCE_DIR}/test/gTest_FitsImage.cxx
+            PROPERTIES COMPILE_OPTIONS
+                "-ftime-trace;-ftime-report;-fproc-stat-report=${CMAKE_BINARY_DIR}/proc-stat.csv")
+    else()
+        message(WARNING "DST_TIME_TRACE needs Clang (compiler: ${CMAKE_CXX_COMPILER_ID}): ignored")
+    endif()
 endif()
 
 message("${BoldYellow}-- CMAKE INSTALL PREFIX : ${ColourReset}${CMAKE_INSTALL_PREFIX}")
@@ -408,6 +425,20 @@ if(BUILD_TESTS)
     message("${Blue}-- Test executables ${ColourReset} ${TEST_NAMES} (run with ctest)")
 else()
     set(DSTFITS_TESTS OFF)
+endif()
+
+# Link of the profiled targets (DST_TIME_TRACE, see COMPILER). Placed here because the targets must exist.
+#  - CPU time and peak memory: the clang++ driver adds one line for the linker it runs ("ld", output,
+#    total and user CPU time in µs, peak memory) to proc-stat.csv. The CPU time sums all the threads
+#    of the linker (the ThinLTO back ends run in parallel).
+#  - Wall-clock time: 'cmake -E time' wraps the link command and prints the elapsed time in the build output.
+if(DST_TIME_TRACE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    foreach(_tt DSTfits gTest_FitsImage)
+        if(TARGET ${_tt})
+            target_link_options(${_tt} PRIVATE "-fproc-stat-report=${CMAKE_BINARY_DIR}/proc-stat.csv")
+            set_property(TARGET ${_tt} PROPERTY CXX_LINKER_LAUNCHER ${CMAKE_COMMAND} -E time)
+        endif()
+    endforeach()
 endif()
 
 #-------------------- Doxygen documentation (target: doc, written in build/doc)
