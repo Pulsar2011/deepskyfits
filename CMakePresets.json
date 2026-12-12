@@ -28,12 +28,25 @@
                 "CMAKE_BUILD_TYPE": "Debug",
                 "WITH_ASAN": "ON"
             }
+        },
+        {
+            "name": "time-trace",
+            "displayName": "Release build with Clang compile-time profiling in build-time-trace/",
+            "binaryDir": "${sourceDir}/build-time-trace",
+            "warnings": { "dev": false },
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_COMPILER": "clang++",
+                "DST_TIME_TRACE": "ON"
+            }
         }
     ],
     "buildPresets": [
         { "name": "default", "configurePreset": "default" },
         { "name": "debug", "configurePreset": "debug" },
-        { "name": "asan", "configurePreset": "asan" }
+        { "name": "asan", "configurePreset": "asan" },
+        { "name": "time-trace", "configurePreset": "time-trace", "targets": [ "DSTfits", "gTest_FitsImage" ] }
     ],
     "testPresets": [
         { "name": "default", "configurePreset": "default", "output": { "outputOnFailure": true } },

@@ -55,7 +55,49 @@ class FITSmanager;
         }
         return out;
     }
-    
+
+    /**
+     *  @details Parallel loop of the arithmetic operators (see FITSimg.h). Defined here rather than
+     *           in the header, so the scheduler and its std::async machinery are compiled once
+     *           instead of once per worker.
+     *  @param n:         Number of elements.
+     *  @param threshold: Element count from which [0, n) is split into hardware_concurrency() chunks.
+     *  @param fn:        Worker, called as fn(context, begin, end) on each chunk.
+     *  @param context:   Data of the worker, on the stack of the caller.
+     */
+    void FITScube::ForEachChunk(const size_t n, const size_t threshold, ChunkFunction fn, const void* context)
+    {
+        if(n == 0)
+            return;
+
+        const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+        if(hw == 1 || n < threshold)
+        {
+            fn(context, 0, n);
+            return;
+        }
+
+        const size_t chunks    = std::min(hw, n);
+        const size_t chunkSize = (n + chunks - 1) / chunks;
+
+        std::vector< std::future<void> > futs;
+        futs.reserve(chunks - 1);
+        for(size_t c = 1; c < chunks; ++c)
+        {
+            const size_t begin = c * chunkSize;
+            if(begin >= n)
+                break;
+            const size_t end = std::min(n, begin + chunkSize);
+            futs.emplace_back(std::async(std::launch::async, fn, context, begin, end));
+        }
+
+        // first chunk on the calling thread. If it throws, the destructors of the std::async
+        // futures wait for their threads, so context is never used after the caller's frame ends.
+        fn(context, 0, std::min(n, chunkSize));
+        for(std::future<void>& f : futs)
+            f.get();
+    }
+
     /**
      *  @brief construct NAXIS size std::vector for n dimension
      *
@@ -1016,6 +1058,148 @@ class FITSmanager;
 
 #pragma region * Data operation
 
+
+#pragma endregion
+#pragma endregion
+
+#pragma region - FITSimg class implementation
+#pragma region * Scalar operator kernels
+    // Defined here, before the explicit instantiations below, so that template class FITSimg<T>
+    // emits them once per storage type. The template operators of FITSimg.h convert their operand
+    // to T and call them: other translation units link against these definitions.
+
+    /**
+     *  @details Add v to every unmasked pixel (kernel of FITSimg<T>::operator+=(const S&)).
+     *  @param v: Offset, already converted to the storage type T.
+     */
+    template< typename T >
+    void FITSimg<T>::ScalarAdd(const T v)
+    {
+        WithTypedData<T>([&](std::valarray<T>& arr)
+        {
+            const size_t n = arr.size();
+            if(n == 0)
+                return;
+            if(mask.size() != n)
+                throw FITSexception(SHARED_BADARG,"FITScube::operator+=","mask/data size mismatch");
+
+            struct Context { T* a; const bool* msk; T v; };   // what a capture list would hold
+            const Context ctx{ &arr[0], &mask[0], v };
+
+            const ChunkFunction worker = [](const void* raw, size_t begin, size_t end)
+            {
+                // local copies first: read through the context, a store to pa[i] could alias
+                // its fields (v has type T) and clang would not vectorize the loop
+                const Context&    c  = *static_cast<const Context*>(raw);
+                T* const          pa = c.a;
+                const bool* const pm = c.msk;
+                const T           s  = c.v;
+                for(size_t i = begin; i < end; ++i)
+                    pa[i] = pm[i] ? pa[i] : FITSimg<T>::wrapOp(pa[i], s, std::plus<>());
+            };
+            ForEachChunk(n, ScalarParallelThreshold(), worker, &ctx);
+        });
+    }
+
+    /**
+     *  @details Subtract v from every unmasked pixel (kernel of FITSimg<T>::operator-=(const S&)).
+     *  @param v: Offset, already converted to the storage type T.
+     */
+    template< typename T >
+    void FITSimg<T>::ScalarSub(const T v)
+    {
+        WithTypedData<T>([&](std::valarray<T>& arr)
+        {
+            const size_t n = arr.size();
+            if(n == 0)
+                return;
+            if(mask.size() != n)
+                throw FITSexception(SHARED_BADARG,"FITScube::operator-=","mask/data size mismatch");
+
+            struct Context { T* a; const bool* msk; T v; };   // what a capture list would hold
+            const Context ctx{ &arr[0], &mask[0], v };
+
+            const ChunkFunction worker = [](const void* raw, size_t begin, size_t end)
+            {
+                // local copies first: read through the context, a store to pa[i] could alias
+                // its fields (v has type T) and clang would not vectorize the loop
+                const Context&    c  = *static_cast<const Context*>(raw);
+                T* const          pa = c.a;
+                const bool* const pm = c.msk;
+                const T           s  = c.v;
+                for(size_t i = begin; i < end; ++i)
+                    pa[i] = pm[i] ? pa[i] : FITSimg<T>::wrapOp(pa[i], s, std::minus<>());
+            };
+            ForEachChunk(n, ScalarParallelThreshold(), worker, &ctx);
+        });
+    }
+
+    /**
+     *  @details Multiply every unmasked pixel by v (kernel of FITSimg<T>::operator*=(const S&)).
+     *  @param v: Scaling factor, already converted to the storage type T.
+     */
+    template< typename T >
+    void FITSimg<T>::ScalarMul(const T v)
+    {
+        WithTypedData<T>([&](std::valarray<T>& arr)
+        {
+            const size_t n = arr.size();
+            if(n == 0)
+                return;
+            if(mask.size() != n)
+                throw FITSexception(SHARED_BADARG,"FITScube::operator*=","mask/data size mismatch");
+
+            struct Context { T* a; const bool* msk; T v; };   // what a capture list would hold
+            const Context ctx{ &arr[0], &mask[0], v };
+
+            const ChunkFunction worker = [](const void* raw, size_t begin, size_t end)
+            {
+                // local copies first: read through the context, a store to pa[i] could alias
+                // its fields (v has type T) and clang would not vectorize the loop
+                const Context&    c  = *static_cast<const Context*>(raw);
+                T* const          pa = c.a;
+                const bool* const pm = c.msk;
+                const T           s  = c.v;
+                for(size_t i = begin; i < end; ++i)
+                    pa[i] = pm[i] ? pa[i] : FITSimg<T>::wrapOp(pa[i], s, std::multiplies<>());
+            };
+            ForEachChunk(n, ScalarParallelThreshold(), worker, &ctx);
+        });
+    }
+
+    /**
+     *  @details Divide every unmasked pixel by v (kernel of FITSimg<T>::operator/=(const S&)).
+     *  @param v: Divisor, already converted to the storage type T; never 0, operator/= rejects
+     *            a zero converted divisor before the call.
+     */
+    template< typename T >
+    void FITSimg<T>::ScalarDiv(const T v)
+    {
+        WithTypedData<T>([&](std::valarray<T>& arr)
+        {
+            const size_t n = arr.size();
+            if(n == 0)
+                return;
+            if(mask.size() != n)
+                throw FITSexception(SHARED_BADARG,"FITScube::operator/=","mask/data size mismatch");
+
+            struct Context { T* a; const bool* msk; T v; };   // what a capture list would hold
+            const Context ctx{ &arr[0], &mask[0], v };
+
+            const ChunkFunction worker = [](const void* raw, size_t begin, size_t end)
+            {
+                // local copies first: read through the context, a store to pa[i] could alias
+                // its fields (v has type T) and clang would not vectorize the loop
+                const Context&    c  = *static_cast<const Context*>(raw);
+                T* const          pa = c.a;
+                const bool* const pm = c.msk;
+                const T           s  = c.v;
+                for(size_t i = begin; i < end; ++i)
+                    pa[i] = pm[i] ? pa[i] : FITSimg<T>::wrapDiv(pa[i], s);
+            };
+            ForEachChunk(n, ScalarParallelThreshold(), worker, &ctx);
+        });
+    }
 
 #pragma endregion
 #pragma endregion
