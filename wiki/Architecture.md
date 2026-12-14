@@ -39,19 +39,50 @@ using namespace DSL;
 The figure below shows how the main objects are obtained from one another. `FITSmanager` is the entry point: every header, image and table it returns is an independent object held in memory.
 
 ```mermaid
-graph LR
-    F["FITS file"] -->|CFITSIO| M["FITSmanager"]
-    M -->|"GetTable..."| T["FITStable"]
-    M -->|"GetHeader..."| H["FITShdu"]
-    M -->|"GetImage..."| C["FITScube, FITSimg"]
-    C --> H["FITShdu"]
-    C --> W["FITSwcs"]
-    T --> H["FITShdu"]
-    T --> K["FITScolumn ..."]
-    C -->|"Write, AppendImage"| F
-    T -->|"write, InsertTable, UpdateTable"| F
-```
+%%{init: {"flowchart": {"defaultRenderer": "elk"}}}%%
+graph TB
+    F["FITS file"]
+    M["FITSmanager"]
+    H["FITShdu"]
+    C["FITScube FITSimg#lt;T#gt;"]
+    T["FITStable"]
+    W["FITSwcs"]
+    K["FITScolumn ..."]
 
+    %% Level 1 -> 2
+    F -->|CFITSIO| M
+
+    M ~~~ C ~~~ W
+    F ~~~ M ~~~ H
+    M ~~~ T ~~~ K
+
+    %% Write-back to disk
+    C -.->|"Write, AppendImage"| F
+    T -.->|"write, InsertTable, UpdateTable"| F
+
+    %% Level 2 -> 3
+    M -->|"GetHeader..."| H
+
+    %% Level 3 -> 4 (the header is shared by the data containers)
+
+    M -->|"GetImage..."| C
+    M -->|"GetTable..."| T
+
+    subgraph image ["FITS image and data cube"]
+        direction TB
+        C --> W
+    end
+    C -->|"FITScube::hdu()"| H
+
+    subgraph tbl ["FITS table"]
+        direction TB
+        T --> K
+    end
+    T -->|"FITStable::hdu()"| H
+
+    %% Level 5 -> 6
+    H <-.->|"from/to header"| W
+```
 ---
 
 ## 3. Load, work in memory, write back
