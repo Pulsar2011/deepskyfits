@@ -105,25 +105,25 @@ Tests are based on GoogleTest and come with automated test data download.
 The user documentation of DeepSkyFits is its [wiki](https://gitlab.in2p3.fr/deepskyproject/deepskyfits/-/wikis/home), whose home page is this README. Each group of classes has a page there that explains its concepts and gives worked examples; the sections below summarise these pages and link to them.
 
 ### Architecture
-The library reads an HDU once into memory, processes it there and writes it back explicitly. The [Architecture](Architecture) page describes this pattern, the roles of the classes, and the conventions they all share on pixel indices, the pixel mask, types, errors and threads.
+The library reads an HDU once into memory, processes it there and writes it back explicitly. The [Architecture](https://gitlab.in2p3.fr/deepskyproject/deepskyfits/-/wikis/Architecture) page describes this pattern, the roles of the classes, and the conventions they all share on pixel indices, the pixel mask, types, errors and threads.
 
 ### FITSmanager: files and HDUs
-`FITSmanager` is the entry point of the library. It opens or creates a FITS file, moves between its HDUs, reads their headers, images and tables, and writes new or updated HDUs back to the file. See [FITSmanager](FITSmanager).
+`FITSmanager` is the entry point of the library. It opens or creates a FITS file, moves between its HDUs, reads their headers, images and tables, and writes new or updated HDUs back to the file. See [FITSmanager](https://gitlab.in2p3.fr/deepskyproject/deepskyfits/-/wikis/FITSmanager).
 
 ### FITShdu: headers and keywords
-`FITShdu` holds the header of one HDU as a dictionary of typed `FITSkeyword` objects, which are read, set and written through it. See [FITShdu](FITShdu).
+`FITShdu` holds the header of one HDU as a dictionary of typed `FITSkeyword` objects, which are read, set and written through it. See [FITShdu](https://gitlab.in2p3.fr/deepskyproject/deepskyfits/-/wikis/FITShdu).
 
 ### FITSimg: images and data cubes
-`FITScube` and its typed implementation `FITSimg<T>` hold an N-dimensional image in memory together with its header, its pixel mask and its WCS. They provide arithmetic, statistics, extraction of layers and windows, and rebinning, and every operation skips the masked pixels. See [FITSimg](FITSimg).
+`FITScube` and its typed implementation `FITSimg<T>` hold an N-dimensional image in memory together with its header, its pixel mask and its WCS. They provide arithmetic, statistics, extraction of layers and windows, and rebinning, and every operation skips the masked pixels. See [FITSimg](https://gitlab.in2p3.fr/deepskyproject/deepskyfits/-/wikis/FITSimg).
 
 ### FITStable: binary and ASCII tables
-`FITStable` holds an ASCII or binary table in memory as a list of typed columns, `FITScolumn<T>`, each described by a `FITSform`. Tables are read from a file, built column by column or row by row, sorted, and written to FITS or CSV files. See [FITStable](FITStable).
+`FITStable` holds an ASCII or binary table in memory as a list of typed columns, `FITScolumn<T>`, each described by a `FITSform`. Tables are read from a file, built column by column or row by row, sorted, and written to FITS or CSV files. See [FITStable](https://gitlab.in2p3.fr/deepskyproject/deepskyfits/-/wikis/FITStable).
 
 ### Table selection
-A `RowSet` holds the rows of a table that satisfy conditions on column values, written with a builder (`select`), comparison operators (`filter`), a text expression (`where`) or a computed column (`computeColumn`). `ColumnView<T>` and `ColumnHandle` then read or modify a column on the selected rows only. See [Table selection](Table-selection).
+A `RowSet` holds the rows of a table that satisfy conditions on column values, written with a builder (`select`), comparison operators (`filter`), a text expression (`where`) or a computed column (`computeColumn`). `ColumnView<T>` and `ColumnHandle` then read or modify a column on the selected rows only. See [Table selection](https://gitlab.in2p3.fr/deepskyproject/deepskyfits/-/wikis/Table-selection).
 
 ### FITSwcs: world coordinate systems
-`FITSwcs` wraps WCSLIB. It converts pixel coordinates into world coordinates and back, writes the WCS as header keywords, changes the celestial system, and keeps the WCS of a sub-image consistent with its parent. See [FITSwcs](FITSwcs).
+`FITSwcs` wraps WCSLIB. It converts pixel coordinates into world coordinates and back, writes the WCS as header keywords, changes the celestial system, and keeps the WCS of a sub-image consistent with its parent. See [FITSwcs](https://gitlab.in2p3.fr/deepskyproject/deepskyfits/-/wikis/FITSwcs).
 
 ### SkyCoordinates: positions on the sky
 `EquatorialCoordinates`, `GalacticCoordinates` and `EclipticCoordinates` describe the position of an object with its proper motion, parallax, radial velocity and epoch. Through SuperNOVAS, they convert a position between systems and reference frames and move a star to another epoch. See [SkyCoordinates](https://gitlab.in2p3.fr/deepskyproject/deepskyfits/-/wikis/SkyCoordinates).
@@ -135,7 +135,7 @@ The class `unit` parses the physical units written in the FITS syntax and derive
 
 # C++ API reference
 
-The API reference generated by Doxygen is published at https://deepskyfits-4be303.pages.in2p3.fr/. The wiki page [API reference](API-reference) lists its entry points and its classes by topic.
+The API reference generated by Doxygen is published at https://deepskyfits-4be303.pages.in2p3.fr/. The wiki page [API reference](https://gitlab.in2p3.fr/deepskyproject/deepskyfits/-/wikis/API-reference) lists its entry points and its classes by topic.
 
 --------------------------------------------------------------------------------
 

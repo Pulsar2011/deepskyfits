@@ -104,7 +104,6 @@ wiki:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes:
         - wiki/**/*
-        - README.md
         - DeepSkyFitsLogo.png
         - .gitlab-ci.yml
   script:
@@ -128,7 +127,6 @@ wiki-github:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes:
         - wiki/**/*
-        - README.md
         - DeepSkyFitsLogo.png
   script:
     - apk add --no-cache git rsync
