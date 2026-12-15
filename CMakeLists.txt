@@ -369,6 +369,9 @@ if(TARGET cpp)
 endif()
 set(CMAKE_INSTALL_RPATH "${CMAKE_INSTALL_PREFIX}/lib")
 set_target_properties(DSTfits PROPERTIES INSTALL_RPATH "${CMAKE_INSTALL_RPATH}")
+# Minuit2 needs Minuit2Math: without a runpath of its own, a program that links Minuit2 cannot
+# load Minuit2Math (an executable's RUNPATH covers only its direct dependencies).
+set_target_properties(Minuit2 Minuit2Math PROPERTIES INSTALL_RPATH "${CMAKE_INSTALL_RPATH}")
 
 #-------------------- Tests
 if(BUILD_TESTS)
