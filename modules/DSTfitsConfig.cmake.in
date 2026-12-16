@@ -2,9 +2,17 @@
 
 if(NOT TARGET DSTfits::DSTfits)
     add_library(DSTfits::DSTfits SHARED IMPORTED)
+    # Same public interface as the DSTfits target of the build tree:
+    #   include/          <DSTfits/...>, <wcslib/...>
+    #   include/DSTfits   "FITSimg.h", ... without the folder
+    #   include/cfitsio   <fitsio.h>, included by FITSdata.h, FITShdu.h, FITStable.h, FITSmanager.h
+    #   include/Minuit2   <Minuit2/...>, included by FITSstatistic.h
+    # cfitsio and wcslib are static inside libDSTfits; Minuit2 is a public shared dependency,
+    # whose symbols the inline code of FITSstatistic.h uses.
     set_target_properties(DSTfits::DSTfits PROPERTIES
         IMPORTED_LOCATION "${PACKAGE_PREFIX_DIR}/lib/libDSTfits${CMAKE_SHARED_LIBRARY_SUFFIX}"
-        INTERFACE_INCLUDE_DIRECTORIES "${PACKAGE_PREFIX_DIR}/include"
+        INTERFACE_INCLUDE_DIRECTORIES "${PACKAGE_PREFIX_DIR}/include;${PACKAGE_PREFIX_DIR}/include/DSTfits;${PACKAGE_PREFIX_DIR}/include/cfitsio;${PACKAGE_PREFIX_DIR}/include/Minuit2"
+        INTERFACE_LINK_LIBRARIES "${PACKAGE_PREFIX_DIR}/lib/libMinuit2${CMAKE_SHARED_LIBRARY_SUFFIX}"
     )
 endif()
 
